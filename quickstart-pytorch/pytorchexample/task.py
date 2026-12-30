@@ -1,109 +1,163 @@
-"""pytorchexample: A Flower / PyTorch app."""
+"""pytorchexample: Flower + MobileNetV2 pada PAD-UFES-20."""
 
+from collections import OrderedDict
+from pathlib import Path
+
+import numpy as np
+import pandas as pd
 import torch
 import torch.nn as nn
-import torch.nn.functional as F
-from datasets import load_dataset
-from flwr_datasets import FederatedDataset
-from flwr_datasets.partitioner import IidPartitioner
-from torch.utils.data import DataLoader
-from torchvision.transforms import Compose, Normalize, ToTensor
+from PIL import Image
+from torch.utils.data import DataLoader, Dataset
+from torchvision import models
+from torchvision.transforms import Compose, Normalize, Resize, ToTensor
+
+# ---------- Path (relatif terhadap lokasi file ini) ----------
+ROOT = Path(__file__).resolve().parents[2]          # folder fl-skin
+DATA_DIR = ROOT / "data" / "PAD-UFES-20"
+META_CSV = DATA_DIR / "metadata.csv"
+IMG_DIR = DATA_DIR / "images"                       # semua gambar dalam satu folder
+BASELINE_PATH = ROOT / "models" / "mobilenet_padufes.pth"
+
+# URUTAN KELAS HARUS SAMA dengan yang dipakai saat melatih baseline
+CLASSES = ["ACK", "BCC", "MEL", "NEV", "SCC", "SEK"]
+CLASS_TO_IDX = {c: i for i, c in enumerate(CLASSES)}
+
+# Preprocessing HARUS sama dengan baseline (ukuran & normalisasi)
+TRANSFORM = Compose([
+    Resize((224, 224)),
+    ToTensor(),
+    Normalize((0.485, 0.456, 0.406), (0.229, 0.224, 0.225)),
+])
 
 
-class Net(nn.Module):
-    """Model (simple CNN adapted from 'PyTorch: A 60 Minute Blitz')"""
-
-    def __init__(self):
-        super(Net, self).__init__()
-        self.conv1 = nn.Conv2d(3, 6, 5)
-        self.pool = nn.MaxPool2d(2, 2)
-        self.conv2 = nn.Conv2d(6, 16, 5)
-        self.fc1 = nn.Linear(16 * 5 * 5, 120)
-        self.fc2 = nn.Linear(120, 84)
-        self.fc3 = nn.Linear(84, 10)
-
-    def forward(self, x):
-        x = self.pool(F.relu(self.conv1(x)))
-        x = self.pool(F.relu(self.conv2(x)))
-        x = x.view(-1, 16 * 5 * 5)
-        x = F.relu(self.fc1(x))
-        x = F.relu(self.fc2(x))
-        return self.fc3(x)
+# ---------- Model ----------
+def Net(num_classes=6, pretrained=False):
+    w = models.MobileNet_V2_Weights.DEFAULT if pretrained else None
+    m = models.mobilenet_v2(weights=w)
+    m.classifier[1] = nn.Linear(m.last_channel, num_classes)
+    return m
 
 
-fds = None  # Cache FederatedDataset
+def load_baseline(path=BASELINE_PATH):
+    m = Net()
+    m.load_state_dict(torch.load(path, map_location="cpu"))
+    return m
 
-pytorch_transforms = Compose([ToTensor(), Normalize((0.5, 0.5, 0.5), (0.5, 0.5, 0.5))])
+
+def get_weights(net):
+    return [v.cpu().numpy() for _, v in net.state_dict().items()]
 
 
-def apply_transforms(batch):
-    """Apply transforms to the partition from FederatedDataset."""
-    batch["img"] = [pytorch_transforms(img) for img in batch["img"]]
-    return batch
+def set_weights(net, params):
+    sd = OrderedDict(
+        {k: torch.tensor(v) for k, v in zip(net.state_dict().keys(), params)}
+    )
+    net.load_state_dict(sd, strict=True)
+
+
+# ---------- Data ----------
+_IMG_INDEX = None
+
+
+def _find_img(name):
+    """Cari file gambar di seluruh subfolder data/PAD-UFES-20."""
+    global _IMG_INDEX
+    if _IMG_INDEX is None:
+        _IMG_INDEX = {p.name: p for p in DATA_DIR.rglob("*") if p.suffix.lower() in (".png", ".jpg", ".jpeg")}
+    return _IMG_INDEX[name]
+
+
+class PadUfesDataset(Dataset):
+    def __init__(self, df, transform=TRANSFORM):
+        self.df = df.reset_index(drop=True)
+        self.transform = transform
+
+    def __len__(self):
+        return len(self.df)
+
+    def __getitem__(self, i):
+        row = self.df.iloc[i]
+        img = Image.open(_find_img(row["img_id"])).convert("RGB")
+        return self.transform(img), int(row["label"])
+
+def _read_meta():
+    df = pd.read_csv(META_CSV)
+    df["label"] = df["diagnostic"].map(CLASS_TO_IDX)
+    return df
+
+
+def _split_by_patient(df, frac, seed):
+    """Pisahkan df jadi (sisa, bagian frac) berdasarkan patient_id."""
+    patients = np.array(sorted(df["patient_id"].unique()))
+    rng = np.random.default_rng(seed)
+    rng.shuffle(patients)
+    n = max(1, int(len(patients) * frac))
+    part = df[df["patient_id"].isin(patients[:n])]
+    rest = df[df["patient_id"].isin(patients[n:])]
+    return rest, part
+
+
+def _global_split(seed=42, test_frac=0.15):
+    """Test set global dipisah dulu per pasien; sisanya dibagi ke klien."""
+    df = _read_meta()
+    train_pool, test_df = _split_by_patient(df, test_frac, seed)
+    return train_pool, test_df
+
+
+def partition_ids(df, num_partitions, seed=42):
+    patients = np.array(sorted(df["patient_id"].unique()))
+    rng = np.random.default_rng(seed)
+    rng.shuffle(patients)
+    groups = np.array_split(patients, num_partitions)
+    return [df[df["patient_id"].isin(g)] for g in groups]  # IID sederhana
 
 
 def load_data(partition_id: int, num_partitions: int, batch_size: int):
-    """Load partition CIFAR10 data."""
-    # Only initialize `FederatedDataset` once
-    global fds
-    if fds is None:
-        partitioner = IidPartitioner(num_partitions=num_partitions)
-        fds = FederatedDataset(
-            dataset="uoft-cs/cifar10",
-            partitioners={"train": partitioner},
-        )
-    partition = fds.load_partition(partition_id)
-    # Divide data on each node: 80% train, 20% test
-    partition_train_test = partition.train_test_split(test_size=0.2, seed=42)
-    # Construct dataloaders
-    partition_train_test = partition_train_test.with_transform(apply_transforms)
-    trainloader = DataLoader(
-        partition_train_test["train"], batch_size=batch_size, shuffle=True
-    )
-    testloader = DataLoader(partition_train_test["test"], batch_size=batch_size)
-    return trainloader, testloader
+    train_pool, _ = _global_split()
+    part = partition_ids(train_pool, num_partitions)[partition_id]
+    train_df, val_df = _split_by_patient(part, 0.2, seed=42)
+    trainloader = DataLoader(PadUfesDataset(train_df), batch_size=batch_size,
+                             shuffle=True, num_workers=0)
+    valloader = DataLoader(PadUfesDataset(val_df), batch_size=batch_size,
+                           num_workers=0)
+    return trainloader, valloader
 
 
 def load_centralized_dataset():
-    """Load test set and return dataloader."""
-    # Load entire test set
-    test_dataset = load_dataset("uoft-cs/cifar10", split="test")
-    dataset = test_dataset.with_format("torch").with_transform(apply_transforms)
-    return DataLoader(dataset, batch_size=128)
+    """Test set global (pasien tidak dipakai klien mana pun)."""
+    _, test_df = _global_split()
+    return DataLoader(PadUfesDataset(test_df), batch_size=64, num_workers=0)
 
 
+# ---------- Train & test ----------
 def train(net, trainloader, epochs, lr, device):
-    """Train the model on the training set."""
-    net.to(device)  # move model to GPU if available
-    criterion = torch.nn.CrossEntropyLoss().to(device)
+    net.to(device)
+    criterion = nn.CrossEntropyLoss().to(device)
     optimizer = torch.optim.SGD(net.parameters(), lr=lr, momentum=0.9)
     net.train()
     running_loss = 0.0
     for _ in range(epochs):
-        for batch in trainloader:
-            images = batch["img"].to(device)
-            labels = batch["label"].to(device)
+        for images, labels in trainloader:
+            images, labels = images.to(device), labels.to(device)
             optimizer.zero_grad()
             loss = criterion(net(images), labels)
             loss.backward()
             optimizer.step()
             running_loss += loss.item()
-    avg_trainloss = running_loss / (epochs * len(trainloader))
-    return avg_trainloss
+    return running_loss / max(1, epochs * len(trainloader))
 
 
 def test(net, testloader, device):
-    """Validate the model on the test set."""
     net.to(device)
-    criterion = torch.nn.CrossEntropyLoss()
+    net.eval()
+    criterion = nn.CrossEntropyLoss()
     correct, loss = 0, 0.0
     with torch.no_grad():
-        for batch in testloader:
-            images = batch["img"].to(device)
-            labels = batch["label"].to(device)
+        for images, labels in testloader:
+            images, labels = images.to(device), labels.to(device)
             outputs = net(images)
             loss += criterion(outputs, labels).item()
-            correct += (torch.max(outputs.data, 1)[1] == labels).sum().item()
+            correct += (outputs.argmax(1) == labels).sum().item()
     accuracy = correct / len(testloader.dataset)
-    loss = loss / len(testloader)
-    return loss, accuracy
+    return loss / len(testloader), accuracy
