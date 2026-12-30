@@ -10,7 +10,9 @@ from torchvision.transforms import (ColorJitter, Compose, Normalize, RandomHoriz
 from pytorchexample.task import (BASELINE_PATH, CLASSES, PadUfesDataset, Net,
                                  _global_split, _split_by_patient)
 
-EPOCHS, BATCH, LR = 15, 8, 1e-3
+EPOCHS, BATCH, LR, UNFREEZE_AT = 30, 32, 1e-4, 5
+torch.manual_seed(0)
+np.random.seed(0)
 device = "cuda" if torch.cuda.is_available() else "cpu"
 print("device:", device)
 
@@ -20,23 +22,27 @@ train_tf = Compose([
     ToTensor(), Normalize((0.485, 0.456, 0.406), (0.229, 0.224, 0.225)),
 ])
 
-# split per pasien: test global sama dengan yang dipakai FL
 train_pool, test_df = _global_split()
 train_df, val_df = _split_by_patient(train_pool, 0.15, seed=1)
 print(len(train_df), "train |", len(val_df), "val |", len(test_df), "test")
 
-train_loader = DataLoader(PadUfesDataset(train_df, train_tf), batch_size=BATCH, shuffle=True)
-val_loader = DataLoader(PadUfesDataset(val_df), batch_size=64)
-test_loader = DataLoader(PadUfesDataset(test_df), batch_size=64)
+nw = 2 if device == "cuda" else 0
+train_loader = DataLoader(PadUfesDataset(train_df, train_tf), batch_size=BATCH,
+                          shuffle=True, num_workers=nw)
+val_loader = DataLoader(PadUfesDataset(val_df), batch_size=64, num_workers=nw)
+test_loader = DataLoader(PadUfesDataset(test_df), batch_size=64, num_workers=nw)
 
-# bobot kelas untuk data tidak seimbang
 counts = np.bincount(train_df["label"], minlength=len(CLASSES)).astype(float)
 weights = torch.tensor(counts.sum() / (len(CLASSES) * np.maximum(counts, 1)),
                        dtype=torch.float32).to(device)
 
 net = Net(pretrained=True).to(device)
 criterion = nn.CrossEntropyLoss(weight=weights)
-opt = torch.optim.Adam(net.parameters(), lr=LR)
+opt = torch.optim.AdamW(net.parameters(), lr=LR, weight_decay=1e-4)
+sched = torch.optim.lr_scheduler.CosineAnnealingLR(opt, T_max=EPOCHS)
+
+for p in net.features.parameters():      # awal: hanya classifier yang dilatih
+    p.requires_grad = False
 
 
 def predict(loader):
@@ -52,6 +58,9 @@ def predict(loader):
 best = 0.0
 BASELINE_PATH.parent.mkdir(exist_ok=True)
 for ep in range(EPOCHS):
+    if ep == UNFREEZE_AT:
+        for p in net.features.parameters():
+            p.requires_grad = True
     net.train()
     total = 0.0
     for x, y in train_loader:
@@ -61,14 +70,16 @@ for ep in range(EPOCHS):
         loss.backward()
         opt.step()
         total += loss.item()
+    sched.step()
     ys, ps = predict(val_loader)
+    f1 = f1_score(ys, ps, average="macro")
     bacc = balanced_accuracy_score(ys, ps)
-    print(f"epoch {ep+1}/{EPOCHS} loss {total/len(train_loader):.3f} val_balanced_acc {bacc:.3f}")
-    if bacc > best:
-        best = bacc
-        torch.save(net.state_dict(), BASELINE_PATH)   # simpan yang terbaik
+    print(f"epoch {ep+1}/{EPOCHS} loss {total/len(train_loader):.3f} "
+          f"val_macroF1 {f1:.3f} val_bacc {bacc:.3f}")
+    if f1 > best:
+        best = f1
+        torch.save(net.state_dict(), BASELINE_PATH)
 
-# evaluasi akhir pada test global
 net.load_state_dict(torch.load(BASELINE_PATH, map_location=device))
 ys, ps = predict(test_loader)
 print("TEST accuracy:", np.mean(np.array(ys) == np.array(ps)))

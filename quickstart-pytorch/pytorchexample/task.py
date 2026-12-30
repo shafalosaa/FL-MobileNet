@@ -1,5 +1,6 @@
 """pytorchexample: Flower + MobileNetV2 pada PAD-UFES-20."""
 
+import os
 from collections import OrderedDict
 from pathlib import Path
 
@@ -12,18 +13,17 @@ from torch.utils.data import DataLoader, Dataset
 from torchvision import models
 from torchvision.transforms import Compose, Normalize, Resize, ToTensor
 
-# ---------- Path (relatif terhadap lokasi file ini) ----------
-ROOT = Path(__file__).resolve().parents[2]          # folder fl-skin
-DATA_DIR = ROOT / "data" / "PAD-UFES-20"
-META_CSV = DATA_DIR / "metadata.csv"
-IMG_DIR = DATA_DIR / "images"                       # semua gambar dalam satu folder
+# ---------- Path ----------
+ROOT = Path(__file__).resolve().parents[2]          # folder utama repo (fl-skin / FL-MobileNet)
+# Lokasi data bisa diganti lewat variabel lingkungan PADUFES_DIR (dipakai di Kaggle)
+DATA_DIR = Path(os.environ.get("PADUFES_DIR", ROOT / "data" / "PAD-UFES-20"))
 BASELINE_PATH = ROOT / "models" / "mobilenet_padufes.pth"
 
-# URUTAN KELAS HARUS SAMA dengan yang dipakai saat melatih baseline
+# URUTAN KELAS HARUS SAMA saat training baseline dan FL
 CLASSES = ["ACK", "BCC", "MEL", "NEV", "SCC", "SEK"]
 CLASS_TO_IDX = {c: i for i, c in enumerate(CLASSES)}
 
-# Preprocessing HARUS sama dengan baseline (ukuran & normalisasi)
+# Preprocessing HARUS sama untuk baseline dan FL
 TRANSFORM = Compose([
     Resize((224, 224)),
     ToTensor(),
@@ -58,14 +58,30 @@ def set_weights(net, params):
 
 # ---------- Data ----------
 _IMG_INDEX = None
+_META_PATH = None
 
 
 def _find_img(name):
-    """Cari file gambar di seluruh subfolder data/PAD-UFES-20."""
+    """Cari file gambar di seluruh subfolder DATA_DIR."""
     global _IMG_INDEX
     if _IMG_INDEX is None:
-        _IMG_INDEX = {p.name: p for p in DATA_DIR.rglob("*") if p.suffix.lower() in (".png", ".jpg", ".jpeg")}
+        _IMG_INDEX = {
+            p.name: p
+            for p in DATA_DIR.rglob("*")
+            if p.suffix.lower() in (".png", ".jpg", ".jpeg")
+        }
     return _IMG_INDEX[name]
+
+
+def _meta_path():
+    """Cari metadata.csv di DATA_DIR (di subfolder mana pun)."""
+    global _META_PATH
+    if _META_PATH is None:
+        found = list(DATA_DIR.rglob("metadata.csv"))
+        if not found:
+            raise FileNotFoundError(f"metadata.csv tidak ditemukan di {DATA_DIR}")
+        _META_PATH = found[0]
+    return _META_PATH
 
 
 class PadUfesDataset(Dataset):
@@ -81,14 +97,15 @@ class PadUfesDataset(Dataset):
         img = Image.open(_find_img(row["img_id"])).convert("RGB")
         return self.transform(img), int(row["label"])
 
+
 def _read_meta():
-    df = pd.read_csv(META_CSV)
+    df = pd.read_csv(_meta_path())
     df["label"] = df["diagnostic"].map(CLASS_TO_IDX)
     return df
 
 
 def _split_by_patient(df, frac, seed):
-    """Pisahkan df jadi (sisa, bagian frac) berdasarkan patient_id."""
+    """Pisahkan df menjadi (sisa, bagian sebesar frac) berdasarkan patient_id."""
     patients = np.array(sorted(df["patient_id"].unique()))
     rng = np.random.default_rng(seed)
     rng.shuffle(patients)
