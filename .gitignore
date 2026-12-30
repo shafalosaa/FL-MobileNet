@@ -1,0 +1,21 @@
+# environment
+.venv/
+venv/
+__pycache__/
+*.pyc
+
+# data (jangan di-commit)
+data/
+*.csv
+*.jpg
+*.png
+*.jpeg
+
+# hasil dan cache
+outputs/
+.flwr/
+wandb/
+*.log
+
+# rahasia
+.env
